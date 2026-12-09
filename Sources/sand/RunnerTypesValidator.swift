@@ -208,6 +208,12 @@ extension ConfigValidator {
             }
             serverIssues += Self.labelIssues(extraLabels: server.extraLabels, labels: server.labels, known: knownLabels)
             Self.checkDuration(server.pollInterval, key: "pollInterval", label: nil, issues: &serverIssues)
+            if let polling = GitHubDemandClient.pollingEntry(of: index, config: config), polling != index {
+                serverIssues.append(.init(
+                    severity: .warning,
+                    message: "pollInterval \(config.pollInterval(for: server)) is not used, since \(config.githubLabel(polling)) is on the same server with the same App and they share one read of the queue, every \(config.pollInterval(for: config.github[polling])); set one pollInterval for both."
+                ))
+            }
             if let offers = server.offers {
                 if offers.isEmpty {
                     serverIssues.append(.init(severity: .warning, message: "offers is empty, so this server offers no runner types; leave it out to offer every type."))

@@ -280,6 +280,53 @@ struct RouteTableTests {
         #expect(ConfigValidator().validate(config).filter { $0.severity == .error }.isEmpty)
     }
 
+    // Entries on one server with one App share one read of the queue, at the shortest pollInterval among them.
+    @Test func entriesThatShareAReadOfTheQueueShowTheIntervalTheyArePolledAt() throws {
+        let key = try writeTempFile(contents: "key", suffix: ".pem")
+        func config(fast: String, slow: String, server: String = "https://example.ghe.com", app: Int = 1) throws -> Config {
+            try Config.load(data: Data("""
+            runnerTypes:
+              - { name: macos-xcode, vm: { source: { type: local, name: golden }, guest: macos } }
+            github:
+              - { name: fast, serverUrl: https://example.ghe.com, appId: 1, privateKeyPath: \(key.path), organizations: [my-org]\(fast) }
+              - { name: slow, serverUrl: \(server), appId: \(app), privateKeyPath: \(key.path), organizations: [other-org]\(slow) }
+            """.utf8))
+        }
+        func headers(_ config: Config) -> [String] {
+            RouteTable.lines(config, routes: config.routes()).filter { $0.hasPrefix("fast ") || $0.hasPrefix("slow ") }
+        }
+        func warnings(_ config: Config) -> [String] {
+            ConfigValidator().validate(config).map(\.message).filter { $0.contains("is not used") }
+        }
+
+        let shared = try config(fast: ", pollInterval: 15s", slow: ", pollInterval: 5m")
+        #expect(headers(shared) == [
+            "fast  https://example.ghe.com, app 1, polls every 15s",
+            "slow  https://example.ghe.com, app 1, polls every 15s",
+        ])
+        #expect(warnings(shared) == [
+            "github slow: pollInterval 5m is not used, since github fast is on the same server with the same App and they share one read of the queue, every 15s; set one pollInterval for both.",
+        ])
+        let inherited = try config(fast: ", pollInterval: 15s", slow: "")
+        #expect(headers(inherited).last == "slow  https://example.ghe.com, app 1, polls every 15s")
+        #expect(warnings(inherited) == [
+            "github slow: pollInterval 30s is not used, since github fast is on the same server with the same App and they share one read of the queue, every 15s; set one pollInterval for both.",
+        ])
+
+        let agreeing = try config(fast: ", pollInterval: 1m", slow: ", pollInterval: 60s")
+        #expect(headers(agreeing) == [
+            "fast  https://example.ghe.com, app 1, polls every 1m",
+            "slow  https://example.ghe.com, app 1, polls every 60s",
+        ])
+        #expect(warnings(agreeing).isEmpty)
+        let otherServer = try config(fast: ", pollInterval: 15s", slow: ", pollInterval: 5m", server: "https://github.com")
+        #expect(headers(otherServer).last == "slow  https://github.com, app 1, polls every 5m")
+        #expect(warnings(otherServer).isEmpty)
+        let otherApp = try config(fast: ", pollInterval: 15s", slow: ", pollInterval: 5m", app: 2)
+        #expect(headers(otherApp).last == "slow  https://example.ghe.com, app 2, polls every 5m")
+        #expect(warnings(otherApp).isEmpty)
+    }
+
     @Test func aConfigWithOnlyScriptEntriesShowsThemAlone() throws {
         let config = try fixture("sample_script_config.yml")
         #expect(RouteTable.lines(config, routes: config.routes()) == ["Routes:", "", "script", "  buildkite  buildkite-mac  warm 2"])
