@@ -177,6 +177,20 @@ struct VersionLabelTests {
         #expect(RunnerLabels(typeName: "mac").configuredCount == RunnerLabels(typeName: "mac", changes: [LabelChange(version: false)]).configuredCount)
     }
 
+    // The changes are a github entry's and a type's, or a type's and an overrides entry's. The label comes back after the
+    // name.
+    @Test func aVersionSwitchOutweighsALessSpecificLevelsRemove() {
+        let on = RunnerFacts(platform: "osx-arm64", system: "27.1")
+        let entryRemoves = RunnerLabels(typeName: "mac", changes: [LabelChange(add: ["xcode"], remove: ["macos-27"]), LabelChange(version: true)])
+        #expect(entryRemoves.resolved(on) == ["self-hosted", "macOS", "ARM64", "sand", "mac", "macos-27", "xcode"])
+        #expect(entryRemoves.keepsVersion && entryRemoves.keeps(version: "macos-27"))
+        let overridesRemove = RunnerLabels(typeName: "mac", changes: [LabelChange(version: true), LabelChange(remove: ["macos-27"])])
+        #expect(overridesRemove.resolved(on) == ["self-hosted", "macOS", "ARM64", "sand", "mac"])
+        #expect(!overridesRemove.keeps(version: "macos-27") && overridesRemove.keeps(version: "macos-28"))
+        #expect(RunnerLabels(typeName: "mac", changes: [LabelChange(version: false), LabelChange(add: ["macos-27"])]).resolved(on) == ["self-hosted", "macOS", "ARM64", "sand", "mac", "macos-27"])
+        #expect(RunnerLabels(typeName: "mac", changes: [LabelChange(remove: ["macos-27"], version: true)]).resolved(on) == ["self-hosted", "macOS", "ARM64", "sand", "mac", "macos-27"])
+    }
+
     @Test func theSwitchIsWrittenBackInTheLabelsMapAndExtraLabelsKeepsIt() {
         #expect(LabelChange(add: ["x"], version: false).flowYAML == "{ add: [x], version: false }")
         #expect(LabelChange.level(extraLabels: ["a,b"], labels: LabelChange(version: false)) == LabelChange(add: ["a", "b"], version: false))
@@ -266,6 +280,19 @@ struct VersionLabelTests {
         for labels in [["self-hosted", "ubuntu-24.04-arm"], ["self-hosted", "macos-27"], ["self-hosted", "mylinux-1.0"]] {
             #expect(match(labels, box) == .unmatched(.noRouteWithLabels(labels)), "\(labels)")
         }
+    }
+
+    // The type's version: true outweighs its github entry's remove of macos-27, so a job for macos-27 waits for the
+    // version as it would with neither.
+    @Test func aJobWaitsForAVersionItsEntryRemovesWhenItsTypeSwitchesTheVersionOn() throws {
+        try local("golden")
+        let yaml = Self.config(["  - { name: mac, vm: { source: { type: local, name: golden }, guest: macos }, labels: { version: true } }"]) + "\n    labels: { remove: [macos-27] }"
+        let config = try Config.load(path: writeTempFile(contents: yaml).path)
+        let demand = context(config)
+        #expect(demand.routes[0].version == .unknown)
+        #expect(routes(config).map(\.waitsForVersion) == [true])
+        #expect(match(["self-hosted", "macos-27"], demand) == waiting(["self-hosted", "macos-27"], .version, type: "mac", image: "golden"))
+        #expect(try #require(routes(config).first).labels.resolved(RunnerFacts(platform: "osx-arm64", system: "27.1")) == ["self-hosted", "macOS", "ARM64", "sand", "mac", "macos-27"])
     }
 
     // An image that is not pulled yet waits for its pull first, version and all.

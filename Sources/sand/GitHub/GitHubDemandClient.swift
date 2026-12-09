@@ -98,6 +98,23 @@ extension GitHubDemandClient {
         return keys
     }
 
+    static let defaultPollSeconds = ConfigDuration(Config.defaultPollInterval)?.seconds ?? 30
+
+    static func pollSeconds(_ server: Config.GitHubServer, config: Config) -> Int {
+        ConfigDuration(config.pollInterval(for: server))?.seconds ?? defaultPollSeconds
+    }
+
+    // The entry whose pollInterval this one is polled at, as init works it out for their shared client: the shortest,
+    // this entry's own when it is as short. nil when a server URL cannot be read.
+    static func pollingEntry(of index: Int, config: Config) -> Int? {
+        guard let key = try? clientKeys(config: config).first(where: { $0.githubEntries.contains(index) }) else {
+            return nil
+        }
+        let seconds = { (entry: Int) in pollSeconds(config.github[entry], config: config) }
+        let shortest = key.githubEntries.map(seconds).min() ?? seconds(index)
+        return seconds(index) == shortest ? index : key.githubEntries.first { seconds($0) == shortest }
+    }
+
     // The first github entry of a key gives its credential.
     static func credential(for key: DemandClientKey, config: Config) -> Config.GitHubServer {
         config.github[key.githubEntries[0]]
@@ -200,9 +217,8 @@ actor GitHubDemandClient {
         host = try GitHubHost(serverUrl: servers[0].serverUrl)
         app = auth.app
         server = zip(entries, servers).map { $1.resolvedName ?? "github[\($0)]" }.joined(separator: ", ")
-        let fallback = ConfigDuration(Config.defaultPollInterval)?.seconds ?? 30
-        let topLevel = config.pollInterval.flatMap { ConfigDuration($0)?.seconds } ?? fallback
-        let shortest = servers.map { ConfigDuration(config.pollInterval(for: $0))?.seconds ?? fallback }.min() ?? topLevel
+        let topLevel = config.pollInterval.flatMap { ConfigDuration($0)?.seconds } ?? Self.defaultPollSeconds
+        let shortest = servers.map { Self.pollSeconds($0, config: config) }.min() ?? topLevel
         pollInterval = .seconds(shortest)
         let routes = DemandRoute.routes(config: config, entries: entries, guest: guest, notPulled: notPulled, version: version)
         self.routes = routes

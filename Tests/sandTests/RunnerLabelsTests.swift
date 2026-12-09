@@ -3,6 +3,12 @@ import Testing
 @testable import sand
 
 @Suite struct RunnerLabelsTests {
+    private static let fixtures = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("fixtures")
+
     @Test func labelsStartWithWhatConfigShAddedForMacOS() {
         #expect(RunnerLabels().resolved(RunnerFacts(platform: "osx-arm64")) == ["self-hosted", "macOS", "ARM64", "sand"])
         #expect(RunnerLabels().resolved(RunnerFacts(platform: "osx-x64")) == ["self-hosted", "macOS", "X64", "sand"])
@@ -234,6 +240,90 @@ import Testing
             #expect(route.labels.resolved(RunnerFacts(platform: platform)) == routes[route.index].resolvedLabels)
         }
     }
+
+    // The type is more specific than its github entry, so its name: true keeps the name that the entry's remove takes
+    // from the entry's other types.
+    @Test func aTypesNameTrueOutweighsItsEntrysRemoveForTheRouteAndBothRegistrations() throws {
+        let config = try ConfigYAML.load("""
+        runnerTypes:
+          - { name: macos-xcode, vm: { source: { type: local, name: golden }, guest: macos }, labels: { name: true } }
+          - { name: macos-plain, vm: { source: { type: local, name: plain }, guest: macos } }
+        github:
+          - appId: 1
+            privateKeyPath: /k.pem
+            organizations: [my-org]
+            labels: { add: [office], remove: [macos-xcode, macos-plain] }
+            overrides:
+              - { runnerType: macos-xcode, warm: 1 }
+        """)
+        let xcode = ["self-hosted", "macOS", "ARM64", "sand", "macos-xcode", "macos-27", "office"]
+        let plain = ["self-hosted", "macOS", "ARM64", "sand", "macos-27", "office"]
+        let booted = RunnerFacts(platform: "osx-arm64", system: "27.1")
+        #expect(config.routes().map(\.resolvedLabels) == [xcode.filter { $0 != "macos-27" }, plain.filter { $0 != "macos-27" }])
+        #expect(config.routes().map(\.labels.configuredCount) == [5, 4])
+        #expect(try config.warmRouteRunners().map { try #require($0.config.provisioner.github).labels.resolved(booted) } == [xcode])
+        #expect(try ScheduledRoute.routes(config: config).map { $0.labels.resolved(booted) } == [xcode, plain])
+    }
+
+    // The labels as sand worked them out before a switch outweighed a less specific level's remove.
+    private static func earlier(_ labels: RunnerLabels, _ facts: RunnerFacts) -> [String] {
+        func forVM(_ label: String, _ facts: RunnerFacts) -> String? {
+            guard let route = labels.routeFacts else {
+                return label
+            }
+            if route.osLabel?.lowercased() == label.lowercased() {
+                return facts.osLabel
+            }
+            if route.architecture?.lowercased() == label.lowercased() {
+                return facts.architecture
+            }
+            return label
+        }
+        func resolve(_ facts: RunnerFacts, version: Bool) -> [String] {
+            let keepsName = labels.changes.last { $0.name != nil }?.name ?? true
+            var list = facts.defaultLabels + ["sand"] + (keepsName ? [labels.typeName].compactMap { $0.flatMap { forVM($0, facts) } } : [])
+            list += version ? [facts.version].compactMap { $0 } : []
+            for change in labels.changes {
+                let removed = Set((change.remove ?? []).flatMap { [$0, forVM($0, facts)].compactMap { $0?.lowercased() } })
+                list.removeAll { removed.contains($0.lowercased()) }
+                list += (change.add ?? []).compactMap { forVM($0, facts) }
+            }
+            var seen = Set<String>()
+            return list.filter { seen.insert($0.lowercased()).inserted }
+        }
+        let versionOn = labels.changes.last { $0.version != nil }?.version ?? true
+        let room = GuestOS.allCases.allSatisfy { resolve(.route(guest: $0), version: false).count < ConfigValidator.maxLabels }
+        return resolve(facts, version: versionOn && room)
+    }
+
+    // No fixture removes the name or the version at or below a level that switches it on, so every route and both kinds
+    // of registration get the labels they got before, in the same order.
+    @Test func everyFixtureGetsTheLabelsItGotBefore() throws {
+        let manager = FileManager.default
+        let top = try manager.contentsOfDirectory(at: Self.fixtures, includingPropertiesForKeys: nil)
+        let moving = try manager.contentsOfDirectory(at: Self.fixtures.appendingPathComponent("moving-from-runners"), includingPropertiesForKeys: nil)
+        let facts: [RunnerFacts] = [
+            .withoutOS, .route(guest: nil), .route(guest: .linux),
+            RunnerFacts(platform: "osx-arm64", system: "27.1"), RunnerFacts(platform: "linux-arm64", system: "ubuntu 24.04"),
+        ]
+        var compared = 0
+        for file in (top + moving).filter({ $0.pathExtension == "yml" }).sorted(by: { $0.path < $1.path }) {
+            guard let config = try? Config.load(path: file.path) else {
+                continue
+            }
+            let routes = config.routes().map(\.labels)
+            let guests = routes.flatMap { labels in GuestOS.allCases.map { labels.forRoute(guest: $0) } }
+            let warm = config.warmRouteRunners().compactMap { $0.config.provisioner.github?.labels }
+            let scheduled = ((try? ScheduledRoute.routes(config: config)) ?? []).map(\.labels)
+            for labels in routes + guests + warm + scheduled {
+                for fact in facts {
+                    #expect(labels.resolved(fact) == Self.earlier(labels, fact), "\(file.lastPathComponent) \(labels.typeName ?? "-") \(fact)")
+                    compared += 1
+                }
+            }
+        }
+        #expect(compared > 100)
+    }
 }
 
 // labels at each level of a config: defaults, a github entry, a runner type and an overrides entry.
@@ -305,6 +395,17 @@ import Testing
         #expect(try Self.labels(defaults: "labels: { name: true }", entry: "labels: { name: false }") == [off, off])
         #expect(try Self.labels(type: "labels: { name: false }", line: "labels: { name: true }") == [off, Self.base])
         #expect(try Self.labels(type: "labels: { name: false }", line: "labels: { add: [mac] }") == [off, Self.base])
+    }
+
+    // A switch is its level's own word on the name, so it outweighs a less specific level's remove, and the name comes
+    // back in its place after sand.
+    @Test func aNameSwitchOutweighsALessSpecificLevelsRemove() throws {
+        let off = ["self-hosted", "macOS", "ARM64", "sand"]
+        #expect(try Self.labels(entry: "labels: { add: [e], remove: [mac] }", type: "labels: { name: true }") == [Self.base + ["e"], Self.base + ["e"]])
+        #expect(try Self.labels(type: "labels: { name: true }", line: "labels: { remove: [mac] }") == [Self.base, off])
+        #expect(try Self.labels(entry: "labels: { name: false }", type: "labels: { add: [mac] }") == [Self.base, Self.base])
+        #expect(try Self.labels(entry: "labels: { add: [mac] }", type: "labels: { name: false }") == [Self.base, Self.base])
+        #expect(try Self.labels(type: "labels: { remove: [mac], name: true }") == [Self.base, Self.base])
     }
 
     @Test func extraLabelsIsStillReadAtEachLevelAsItsAdd() throws {

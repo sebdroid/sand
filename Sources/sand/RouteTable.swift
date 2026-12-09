@@ -36,7 +36,8 @@ enum RouteTable {
             if let app = server.app {
                 header += ", app \(app)"
             }
-            header += ", polls every \(config.pollInterval(for: server))"
+            let polling = GitHubDemandClient.pollingEntry(of: index, config: config).map { config.github[$0] } ?? server
+            header += ", polls every \(config.pollInterval(for: polling))"
             lines += ["", header] + block(rows.map { ($0, $0.targetsText) }, memory: routeMemory)
         }
         let shared = sharedTargetLines(config, routes: routes)

@@ -200,7 +200,8 @@ struct LabelChange: Decodable, Equatable, Sendable {
 
 // A runner's labels: the built-in ones its facts give, sand, the type's name and the version label, then each level's
 // change in the order defaults, github entry, runner type, overrides entry. Each level takes away what its remove
-// names, then adds.
+// names, then adds, and its name and version switches put that label back in its place or take it off, so a level's
+// switch outweighs a less specific level's remove.
 struct RunnerLabels: Equatable, Sendable {
     // Every label sand gives a route itself, whichever guest it runs.
     static let builtInNames = RunnerLabels.deduplicated(GuestOS.allCases.flatMap { RunnerLabels().resolved(.route(guest: $0)) })
@@ -218,14 +219,13 @@ struct RunnerLabels: Equatable, Sendable {
         self.routeFacts = routeFacts
     }
 
-    // The most specific level that sets name decides.
     var keepsName: Bool {
-        changes.last { $0.name != nil }?.name ?? true
+        switchedOn(typeName, by: \.name, removedText)
     }
 
-    // The same for version, whatever the version is.
+    // Whatever the version is, so only the switches count.
     var versionOn: Bool {
-        changes.last { $0.version != nil }?.version ?? true
+        switchedOn(nil, by: \.version, removedText)
     }
 
     // GitHub takes at most 100 labels, so a route that has as many without the version label leaves it out rather than
@@ -234,19 +234,9 @@ struct RunnerLabels: Equatable, Sendable {
         versionOn && GuestOS.allCases.allSatisfy { labels(.route(guest: $0), version: false).count < ConfigValidator.maxLabels }
     }
 
-    // Whether a label sand gives the route itself stays through every level's remove and add.
-    func keeps(_ label: String) -> Bool {
-        let lowered = label.lowercased()
-        var kept = true
-        for change in changes {
-            if (change.remove ?? []).contains(where: { $0.lowercased() == lowered }) {
-                kept = false
-            }
-            if (change.add ?? []).contains(where: { $0.lowercased() == lowered }) {
-                kept = true
-            }
-        }
-        return kept
+    // An add of the label is left out, since a route that adds a label already carries it.
+    func keeps(version label: String) -> Bool {
+        switchedOn(label, by: \.version, removedText)
     }
 
     // The same levels for a route of this guest, as Config.routes builds it once the guest is known.
@@ -264,15 +254,39 @@ struct RunnerLabels: Equatable, Sendable {
         labels(facts, version: keepsVersion)
     }
 
+    // Removing only ever drops labels and adding appends them, so the built-in ones, the switched ones and the added ones
+    // stay in that order, and each part can be worked out on its own.
     private func labels(_ facts: RunnerFacts, version: Bool) -> [String] {
-        var labels = facts.defaultLabels + ["sand"] + (keepsName ? [typeName].compactMap { $0.flatMap { forVM($0, facts) } } : [])
-        labels += version ? [facts.version].compactMap { $0 } : []
-        for change in changes {
-            let removed = Set((change.remove ?? []).flatMap { [$0, forVM($0, facts)].compactMap { $0?.lowercased() } })
-            labels.removeAll { removed.contains($0.lowercased()) }
-            labels += (change.add ?? []).compactMap { forVM($0, facts) }
+        let removed = changes.map { change in Set((change.remove ?? []).flatMap { [$0, forVM($0, facts)].compactMap { $0?.lowercased() } }) }
+        var builtIn = facts.defaultLabels + ["sand"]
+        var added: [String] = []
+        for (change, gone) in zip(changes, removed) {
+            builtIn.removeAll { gone.contains($0.lowercased()) }
+            added.removeAll { gone.contains($0.lowercased()) }
+            added += (change.add ?? []).compactMap { forVM($0, facts) }
         }
-        return Self.deduplicated(labels)
+        let name = typeName.flatMap { forVM($0, facts) }.flatMap { switchedOn($0, by: \.name, removed) ? $0 : nil }
+        let versionLabel = version ? facts.version.flatMap { switchedOn($0, by: \.version, removed) ? $0 : nil } : nil
+        return Self.deduplicated(builtIn + [name, versionLabel].compactMap { $0 } + added)
+    }
+
+    private var removedText: [Set<String>] {
+        changes.map { Set(($0.remove ?? []).map { $0.lowercased() }) }
+    }
+
+    // A label a switch gives starts on. At each level a remove of its text takes it off and then the level's switch, if
+    // set, decides, so the last level that does either wins.
+    private func switchedOn(_ label: String?, by key: KeyPath<LabelChange, Bool?>, _ removed: [Set<String>]) -> Bool {
+        var on = true
+        for (change, gone) in zip(changes, removed) {
+            if let label, gone.contains(label.lowercased()) {
+                on = false
+            }
+            if let value = change[keyPath: key] {
+                on = value
+            }
+        }
+        return on
     }
 
     private func forVM(_ label: String, _ facts: RunnerFacts) -> String? {

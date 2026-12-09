@@ -173,7 +173,7 @@ struct DemandRoute: Sendable, Equatable {
         guard let guest, missing.count == 1, job.contains(where: { offered.contains($0.lowercased()) }) else {
             return false
         }
-        return VersionLabel.couldBe(missing[0], guest: guest) && template.keeps(missing[0])
+        return VersionLabel.couldBe(missing[0], guest: guest) && template.keeps(version: missing[0])
     }
 
     private static func oncePulled(_ labels: RunnerLabels) -> [GuestOS: [String]] {
