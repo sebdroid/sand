@@ -166,7 +166,11 @@ final class FakeListener: @unchecked Sendable {
                     try await Task.sleep(nanoseconds: 2_000_000)
                 }
             },
+            // As ProcessHandle.terminate, which leaves a process that has already exited alone.
             terminate: { [self] in
+                guard lock.withLock({ exitCode == nil }) else {
+                    return
+                }
                 log.append("run.sh terminated")
                 lock.withLock { terminatedStorage = true }
             }
