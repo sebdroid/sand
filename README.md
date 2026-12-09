@@ -28,7 +28,7 @@ brew install sebdroid/tap/sand
 
 Homebrew loads a formula only from a tap you trust: Tart comes from `openai/tools` and sand from `sebdroid/tap`. With a current Homebrew, the install can end with `Error: Failed to fix install linkage` for Tart, which still leaves everything installed, and `tart --version` then prints a version.
 
-To upgrade, run `brew upgrade sebdroid/tap/sand`. To install one exact release, such as `v1.2.3`, run `brew install sebdroid/tap/sand@1.2.3` and then `brew link sebdroid/tap/sand@1.2.3`, which links it in place of `sand`. To uninstall, first remove your launch agent or launchd job, then run `brew uninstall sebdroid/tap/sand`.
+To upgrade, run `brew upgrade sebdroid/tap/sand`, and then reload a sand that is running, as under [Reloading the config](#reloading-the-config), since it stays the older version until then. To install one exact release, such as `v1.2.3`, run `brew install sebdroid/tap/sand@1.2.3` and then `brew link sebdroid/tap/sand@1.2.3`, which links it in place of `sand`. To uninstall, first remove your launch agent or launchd job, then run `brew uninstall sebdroid/tap/sand`.
 
 If you installed sand and Tart by hand before, remove them first with the uninstall lines under [By hand](#by-hand), because the launchd job runs `/usr/local/bin/sand` in place of Homebrew's, and it and the launch agent find `/usr/local/bin/tart` first.
 
