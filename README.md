@@ -460,6 +460,8 @@ Keep the key readable only by you, as the Quick start does with mode 400, becaus
 
 An App of an organization is registered under the organization's **Settings** > **Developer settings** > **GitHub Apps** > **New GitHub App** on your GitHub server, and installed from **Install App** on its settings page. sand reads the job queue itself and needs no webhook, so clear **Active** under **Webhook**. GitHub keeps only the public half of the key, so the file your browser downloads is the only copy.
 
+For the repositories of a personal account, register the App under your own **Settings** > **Developer settings** > **GitHub Apps**, install it on those repositories, and list them under `repositories` in place of `organizations`. Each gets repository runners. A runner group belongs to an organization, so `runnerGroup` is not for them.
+
 When registering the App, the **minimum required permissions** are each of these that applies to your config:
 
 - Repository permission `Actions`: read-only, to be able to read the queue of waiting jobs. Every route that boots VMs on demand needs it, and a runner type boots its VMs on demand unless its `warm` or an override keeps them warm.
