@@ -32,7 +32,7 @@ final class ConfigValidator {
         detector?.guest(for: vm) ?? vm.guestOverride
     }
 
-    func validate(_ config: Config) -> [ConfigValidationIssue] {
+    func validate(_ config: Config, only: [String] = []) -> [ConfigValidationIssue] {
         var issues = config.keyIssues + Self.hostIssues(config) + Self.runnerCacheFolderIssues(config)
         if config.runnerTypes.isEmpty, config.github.isEmpty, config.script.isEmpty {
             issues.append(.init(severity: .error, message: Self.servesNothing))
@@ -40,7 +40,7 @@ final class ConfigValidator {
         }
         let types = config.resolvedRunnerTypes
         issues.append(contentsOf: validateSharedImageRefresh(types.compactMap { type in type.vm.map { (type.name, $0) } }))
-        issues.append(contentsOf: validateRunnerTypes(config, types: types))
+        issues.append(contentsOf: validateRunnerTypes(config, types: types, only: only))
         issues.append(contentsOf: validateAppNames(config))
         issues.append(contentsOf: validateToolCaches(config, types: types))
         return issues
@@ -198,21 +198,8 @@ final class ConfigValidator {
     // A warm VM whose guest is not known yet counts as macOS, as MacOSSlots counts it, but only a known macOS guest
     // makes an error, since an image pulled later may still turn out to be Linux.
     func validateMacOSGuests(_ config: Config, only: [String] = []) -> [ConfigValidationIssue] {
-        struct Warm {
-            let name: String
-            let count: Int
-            let guest: GuestOS?
-            var route: RunnerRoute? = nil
-        }
         let routes = config.routes(guest: guest(for:)).filter { Config.serves($0.name, only: only) }
-        let types = config.resolvedRunnerTypes
-        let scripts: [Warm] = config.script.compactMap { entry in
-            guard entry.resolvedWarm > 0, Config.serves(entry.name, only: only), let type = config.scriptRunnerType(entry), let vm = types[type].vm else {
-                return nil
-            }
-            return Warm(name: entry.label, count: entry.resolvedWarm, guest: guest(for: vm))
-        }
-        let warm = routes.filter { $0.warm > 0 }.map { Warm(name: $0.warmTitle, count: $0.warm, guest: $0.guest, route: $0) } + scripts
+        let warm = warmVMs(config, routes: routes, only: only)
         let known = warm.filter { $0.guest == .macos }
         let unknown = warm.filter { $0.guest == nil }
         let knownTotal = known.reduce(0) { $0 + $1.count }
@@ -242,6 +229,29 @@ final class ConfigValidator {
             ))
         }
         return issues
+    }
+
+    private struct WarmVMs {
+        let name: String
+        let count: Int
+        let guest: GuestOS?
+        var route: RunnerRoute? = nil
+    }
+
+    private func warmVMs(_ config: Config, routes: [RunnerRoute], only: [String]) -> [WarmVMs] {
+        let types = config.resolvedRunnerTypes
+        let scripts: [WarmVMs] = config.script.compactMap { entry in
+            guard entry.resolvedWarm > 0, Config.serves(entry.name, only: only), let type = config.scriptRunnerType(entry), let vm = types[type].vm else {
+                return nil
+            }
+            return WarmVMs(name: entry.label, count: entry.resolvedWarm, guest: guest(for: vm))
+        }
+        return routes.filter { $0.warm > 0 }.map { WarmVMs(name: $0.warmTitle, count: $0.warm, guest: $0.guest, route: $0) } + scripts
+    }
+
+    // When this holds, validateMacOSGuests already warns that every on-demand route that may boot macOS never boots.
+    func warmTakesEveryMacOSSlot(_ config: Config, routes: [RunnerRoute], only: [String]) -> Bool {
+        warmVMs(config, routes: routes.filter { Config.serves($0.name, only: only) }, only: only).filter { $0.guest != .linux }.reduce(0) { $0 + $1.count } >= Self.macOSGuestsPerHost
     }
 
     // Every issue is a warning, since the Mac that checks may not be the host. Nothing is checked while host.memory is

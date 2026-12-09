@@ -65,6 +65,16 @@ import Yams
         #expect(found.summary == "runner types changed mac, linux.")
     }
 
+    @Test func anOverridesKeyWithNothingUnderItIsNoChange() {
+        let without = "github:\n  - name: work\n    appId: 1\n    overrides:\n      mac: { warm: 1 }\n"
+        for empty in ["", " []"] {
+            let with = without + "      linux:\(empty)\n"
+            #expect(change(without, with).isEmpty, "\(change(without, with))")
+            #expect(change(with, without).isEmpty, "\(change(with, without))")
+        }
+        #expect(change(without, without + "      linux: { warm: 1 }\n").servers == ConfigChange.Group(changed: ["work"]))
+    }
+
     @Test func pollIntervalIsNoticed() {
         let found = change("pollInterval: 30s\n", "pollInterval: 1m\n")
         #expect(found.pollInterval)

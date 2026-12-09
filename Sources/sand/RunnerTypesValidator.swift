@@ -1,7 +1,7 @@
 import Foundation
 
 extension ConfigValidator {
-    func validateRunnerTypes(_ config: Config, types: [Config.ResolvedRunnerType]) -> [ConfigValidationIssue] {
+    func validateRunnerTypes(_ config: Config, types: [Config.ResolvedRunnerType], only: [String] = []) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
         if config.runnerTypes.isEmpty, !config.github.isEmpty {
             issues.append(.init(severity: .error, message: "github lists servers, but runnerTypes is empty; define the types they offer under runnerTypes."))
@@ -22,7 +22,7 @@ extension ConfigValidator {
         issues.append(contentsOf: validateTypes(config, types: types))
         issues.append(contentsOf: validateServers(config, routes: routes))
         issues.append(contentsOf: validateTypeRouteKeys(config, routes: routes))
-        issues.append(contentsOf: validateCaps(config, routes: routes))
+        issues.append(contentsOf: validateCaps(config, routes: routes, only: only))
         issues.append(contentsOf: validateRouteLabels(config, routes: routes))
         issues.append(contentsOf: validateGeneratedNames(config, types: types, routes: routes))
         issues.append(contentsOf: validateScriptEntries(config, types: types))
@@ -453,7 +453,7 @@ extension ConfigValidator {
         return issues
     }
 
-    private func validateCaps(_ config: Config, routes: [RunnerRoute]) -> [ConfigValidationIssue] {
+    private func validateCaps(_ config: Config, routes: [RunnerRoute], only: [String]) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
         var warmByType: [Int: Int] = [:]
         var warmByServer: [Int: Int] = [:]
@@ -474,19 +474,46 @@ extension ConfigValidator {
                 ))
             }
         }
+        let slotsFull = warmTakesEveryMacOSSlot(config, routes: routes, only: only)
+        func neverBoot(_ capped: [RunnerRoute]) -> String? {
+            let titles = capped.filter { $0.isOnDemand && !(slotsFull && $0.guest != .linux) }.map(\.title)
+            return titles.isEmpty ? nil : Self.prose(titles)
+        }
         for (index, type) in config.runnerTypes.enumerated() {
-            if let maxRunners = type.maxRunners, maxRunners > 0, let warm = warmByType[index], warm > maxRunners {
-                let note = Self.warmPerTargetNote(routes.filter { $0.source.type == index })
+            guard let maxRunners = type.maxRunners, maxRunners > 0, let warm = warmByType[index] else {
+                continue
+            }
+            let typeRoutes = routes.filter { $0.source.type == index }
+            let note = Self.warmPerTargetNote(typeRoutes)
+            if warm > maxRunners {
                 issues.append(.init(severity: .error, message: "runnerType \(type.name): its routes keep \(warm) VMs warm, above its maxRunners (\(maxRunners)).\(note)"))
+            } else if warm == maxRunners, let starved = neverBoot(typeRoutes) {
+                issues.append(.init(
+                    severity: .warning,
+                    message: "runnerType \(type.name): its routes keep \(Self.vms(warm)) warm, as many as its maxRunners (\(maxRunners)), so the on-demand runners of \(starved) never boot. Raise maxRunners on the type, or keep fewer VMs warm.\(note)"
+                ))
             }
         }
         for (index, server) in config.github.enumerated() {
-            if let maxRunners = server.maxRunners, maxRunners > 0, let warm = warmByServer[index], warm > maxRunners {
-                let note = Self.warmPerTargetNote(routes.filter { $0.source.server == index })
+            guard let maxRunners = server.maxRunners, maxRunners > 0, let warm = warmByServer[index] else {
+                continue
+            }
+            let serverRoutes = routes.filter { $0.source.server == index }
+            let note = Self.warmPerTargetNote(serverRoutes)
+            if warm > maxRunners {
                 issues.append(.init(severity: .error, message: "\(config.githubLabel(index)): its routes keep \(warm) VMs warm, above its maxRunners (\(maxRunners)).\(note)"))
+            } else if warm == maxRunners, let starved = neverBoot(serverRoutes) {
+                issues.append(.init(
+                    severity: .warning,
+                    message: "\(config.githubLabel(index)): its routes keep \(Self.vms(warm)) warm, as many as its maxRunners (\(maxRunners)), so the on-demand runners of \(starved) never boot. Raise maxRunners on this entry, or keep fewer VMs warm.\(note)"
+                ))
             }
         }
         return issues
+    }
+
+    private static func vms(_ count: Int) -> String {
+        count == 1 ? "1 VM" : "\(count) VMs"
     }
 
     // For a message that counts warm VMs: why a warm of 1 counts as more, and how to keep only some targets warm.

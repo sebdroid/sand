@@ -73,7 +73,7 @@ struct ConfigChange: Equatable, Sendable {
     static func between(old: Config, new: Config) -> ConfigChange {
         var change = ConfigChange()
         change.runnerTypes = compare(old.resolvedRunnerTypes, new.resolvedRunnerTypes) { type, _ in type.name }
-        change.servers = compare(old.github.map(\.labelsFolded), new.github.map(\.labelsFolded)) { server, _ in
+        change.servers = compare(old.github.map(\.asServed), new.github.map(\.asServed)) { server, _ in
             server.name ?? server.serverUrl ?? "github.com"
         }
         change.script = compare(old.script, new.script) { entry, index in
@@ -140,9 +140,10 @@ struct ConfigChange: Equatable, Sendable {
 
 private extension Config.GitHubServer {
     // extraLabels counts as the labels.add it is read as, as it does on a runner type, so following the notice is no
-    // change.
-    var labelsFolded: Config.GitHubServer {
+    // change. A key of overrides with nothing under it serves nothing, so adding or removing one is no change either.
+    var asServed: Config.GitHubServer {
         var server = self
+        server.emptyOverrideKeys = []
         server.labels = LabelChange.level(extraLabels: extraLabels, labels: labels)
         server.extraLabels = nil
         server.overrides = overrides.map { line in

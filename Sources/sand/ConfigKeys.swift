@@ -302,12 +302,34 @@ indirect enum ConfigKeys: Sendable {
             let names = settings.map(\.key)
             let type = named.map { name in FlowYAML.scalar(types.first { $0.lowercased() == name.lowercased() } ?? name) }
                 ?? (types.count == 1 ? FlowYAML.scalar(types[0]) : "<type>")
-            let written = FlowYAML.map(settings.map { ($0.key, FlowYAML.node($0.value)) })
+            let written = FlowYAML.map(writtenSettings(settings))
             let what = names.isEmpty ? "" : "\(ConfigValidator.prose(names)) \(names.count == 1 ? "is a setting" : "are settings"), but "
             let rule = named == nil ? "each key under overrides is a runner type's name" : "each key under overrides is a runner type's name, which takes the place of runnerType"
             issues.append(.init(severity: .error, message: "\(label): overrides: \(what)\(rule); write overrides: { \(type): \(written) }."))
         }
         return issues
+    }
+
+    // extraLabels goes in as the labels it is read as, merged with any labels, as the notice for overrides as a list
+    // writes it, so following one message does not lead to the extraLabels notice or to the one for both being set.
+    private static func writtenSettings(_ settings: [(key: String, value: Node)]) -> [(String, String)] {
+        let raw = settings.map { ($0.key, FlowYAML.node($0.value)) }
+        guard let items = settings.first(where: { $0.key == "extraLabels" })?.value.sequence else {
+            return raw
+        }
+        let words = items.compactMap(\.string)
+        let labelsNode = settings.first { $0.key == "labels" }?.value
+        let labels = labelsNode.flatMap { try? YAMLDecoder().decode(LabelChange.self, from: $0) }
+        guard words.count == items.count, labelsNode == nil || labels != nil, let merged = LabelChange.level(extraLabels: words, labels: labels) else {
+            return raw
+        }
+        return settings.compactMap { key, value -> (String, String)? in
+            switch key {
+            case "extraLabels": ("labels", merged.flowYAML)
+            case "labels": nil
+            default: (key, FlowYAML.node(value))
+            }
+        }
     }
 
     private static func notAMap(key: String, value: Node, type: String?, types: [String]) -> String {
