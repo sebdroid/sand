@@ -53,7 +53,11 @@ struct Doctor: AsyncParsableCommand {
     private func collectIssues(_ report: (String) -> Void) async -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
         let dependencies = ["tart", "ssh", "scp"]
+        let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
+        let serving = ServingSand.find(stateDirectory: stateDirectory)
+        let version = DoctorVersion.current(readingContent: !serving.isEmpty)
         report("sand doctor checks:")
+        ([version.line] + serving.compactMap(version.line(for:))).map(DoctorJobs.printable).forEach(report)
         report("- dependencies: \(dependencies.joined(separator: ", "))")
         let missing = DependencyChecker.missingCommands(dependencies)
         if !missing.isEmpty {
@@ -70,7 +74,6 @@ struct Doctor: AsyncParsableCommand {
         if missing.isEmpty, let configPath = try? location.path() {
             issues += await SSHVerifyCheck.doctor(configPath: Config.expandPath(configPath), runner: SystemProcessRunner(), report: report)
         }
-        let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
         let parks = DoctorParks(stateDirectory: stateDirectory)
         let tartVersion = missing.isEmpty ? await SSHVerifyCheck.tartVersion(SystemProcessRunner()) : nil
         if jobs {
