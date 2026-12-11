@@ -6,6 +6,7 @@ import Foundation
 @available(macOS 15.0, *)
 struct Sand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
+        version: SandVersion.current,
         subcommands: [Run.self, Prepare.self, Destroy.self, Doctor.self, Validate.self]
     )
 
@@ -96,7 +97,7 @@ struct Run: AsyncParsableCommand {
         let allowedRoot = try RootCheck.check("run")
         let carry = ReloadCarry.take()
         let launchPath = LaunchPath.current()
-        let program = launchPath.map { "\($0) -> \(LaunchPath.target(of: $0))" } ?? "unknown"
+        let program = LaunchPath.program(launchPath)
         let runningProgram = launchPath.map { RunningProgram(path: $0) }
         let level = logLevel.resolvedLevel()
         let logSink = try logLevel.makeLogFileSink(terminal: LogTerminal.standardError())
@@ -122,6 +123,14 @@ struct Run: AsyncParsableCommand {
         if let allowedRoot {
             logger.warning(allowedRoot)
         }
+        let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
+        let serving = OwnServeRecord(stateDirectory: stateDirectory, program: program, launchPath: launchPath, sha256: runningProgram?.sha256)
+        // A reload's image holds serve.lock from its first instruction, so it says what it runs before its checks.
+        let servesAlready = carry?.serveLock != nil
+        if servesAlready {
+            serving.start(logger: logger)
+        }
+        defer { serving.remove() }
         try DependencyChecker.requireCommands(["tart", "ssh", "scp"])
         let guestDetector = GuestOSDetector()
         let reloadLogger = Logger(label: "sand.reload", minimumLevel: level, sink: logSink)
@@ -145,7 +154,6 @@ struct Run: AsyncParsableCommand {
         let running = Self.runningLines(logger, program: program)
         running.started(snapshot)
         let only = only
-        let stateDirectory = OnDemandStateStore.defaultDirectory(home: FileManager.default.homeDirectoryForCurrentUser)
         let sshFiles = SSHFileStore.standard(stateDirectory: stateDirectory)
         Self.sweepSSHFiles(sshFiles, logger: logger)
         // Before anything boots, so that sand prepare never builds beside a run that serves.
@@ -157,6 +165,9 @@ struct Run: AsyncParsableCommand {
         }
         _ = await waiting.result
         let serveLock = serveBox.get
+        if !servesAlready {
+            serving.start(logger: logger)
+        }
         let controller = ReloadController(
             running: snapshot,
             watch: watchConfig,
@@ -200,7 +211,14 @@ struct Run: AsyncParsableCommand {
             },
             current: current,
             replacer: PosixSpawnReplacement(),
-            guardReplacement: { signalHandler.replaceProcess($0) },
+            guardReplacement: { replace in
+                signalHandler.replaceProcess {
+                    serving.remove()
+                    let code = replace()
+                    serving.restore()
+                    return code
+                }
+            },
             waitForShutdown: { await signalHandler.waitForShutdown() },
             launchPath: launchPath,
             arguments: restartArguments,
@@ -209,13 +227,19 @@ struct Run: AsyncParsableCommand {
             serveLock: serveLock?.descriptor,
             started: running.started,
             drainFinished: { signalHandler.drainFinished() },
-            releaseServeLock: { serveLock?.release() },
+            releaseServeLock: {
+                serveLock?.release()
+                serving.remove()
+            },
             logger: reloadLogger
         )
         loop.takeLeftRequest(startedByReload: carry != nil)
         stopRequests.attach { loop.requestStop() }
         signalHandler.attachDrain(on: SIGINT) { loop.interrupt() }
-        signalHandler.atExit { loop.removeRequestFromTerminal() }
+        signalHandler.atExit {
+            loop.removeRequestFromTerminal()
+            serving.remove()
+        }
         try await loop.run(config: config, carriedRuns: carry?.runs ?? [:])
         withExtendedLifetime((hangups, stopRequests, serveLock)) {}
     }
