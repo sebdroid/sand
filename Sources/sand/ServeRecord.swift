@@ -192,10 +192,10 @@ struct DoctorVersion: Sendable {
         guard let launchPath, let theirs = record.launchPath else {
             return record.program == program
         }
-        return Self.file(theirs) == Self.file(launchPath)
+        return Self.resolved(theirs) == Self.resolved(launchPath)
     }
 
-    private static func file(_ path: String) -> String {
+    private static func resolved(_ path: String) -> String {
         SystemHostReading.realPath(URL(fileURLWithPath: path))
     }
 
