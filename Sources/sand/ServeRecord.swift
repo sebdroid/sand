@@ -181,7 +181,7 @@ struct DoctorVersion: Sendable {
     }
 
     // By content when both are known, since a dev build and a copy over the file keep the version and the path. Else by
-    // the file each path leads to, so that a link and the file it points at count as one program.
+    // the file each path leads to through every link, so that a link and the file it ends at count as one program.
     private func runsThisProgram(_ record: ServeRecord) -> Bool {
         if let sha256, let theirs = record.sha256 {
             return sha256 == theirs
@@ -192,7 +192,11 @@ struct DoctorVersion: Sendable {
         guard let launchPath, let theirs = record.launchPath else {
             return record.program == program
         }
-        return LaunchPath.target(of: theirs) == LaunchPath.target(of: launchPath)
+        return Self.file(theirs) == Self.file(launchPath)
+    }
+
+    private static func file(_ path: String) -> String {
+        SystemHostReading.realPath(URL(fileURLWithPath: path))
     }
 
     private func reload(_ record: ServeRecord) -> String {

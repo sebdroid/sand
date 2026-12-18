@@ -152,14 +152,16 @@ struct ServingSandTests {
         #expect(unread.line(for: ServingSand(pid: 812, record: Self.record(version: "0.3.0", sha256: nil))) == nil)
     }
 
-    @Test func withoutContentALinkAndTheFileItPointsAtAreOneProgram() throws {
+    @Test func withoutContentALinkAndTheFileItEndsAtAreOneProgram() throws {
         let folder = try TemporaryFolders.make("programs")
         let file = folder.appendingPathComponent("sand-0.3.0").path
         let other = folder.appendingPathComponent("sand-copy").path
         let link = folder.appendingPathComponent("sand").path
         FileManager.default.createFile(atPath: file, contents: Data())
         FileManager.default.createFile(atPath: other, contents: Data())
+        let outer = folder.appendingPathComponent("sand-outer").path
         try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: "sand-0.3.0")
+        try FileManager.default.createSymbolicLink(atPath: outer, withDestinationPath: link)
         let own = DoctorVersion(version: "0.3.0", launchPath: link, program: LaunchPath.program(link), sha256: nil)
         func started(as path: String) -> ServingSand {
             ServingSand(pid: 812, record: ServeRecord(pid: 812, processStart: 1, version: "0.3.0", program: LaunchPath.program(path), launchPath: path, sha256: nil))
@@ -167,7 +169,12 @@ struct ServingSandTests {
 
         #expect(own.line(for: started(as: file)) == nil)
         #expect(own.line(for: started(as: link)) == nil)
+        #expect(own.line(for: started(as: outer)) == nil)
         #expect(own.line(for: started(as: other)) != nil)
+
+        let throughBoth = DoctorVersion(version: "0.3.0", launchPath: outer, program: LaunchPath.program(outer), sha256: nil)
+        #expect(throughBoth.line(for: started(as: file)) == nil)
+        #expect(throughBoth.line(for: started(as: other)) != nil)
     }
 
     @Test func anotherProgramThatRecordedItsVersionIsNamedWithIt() {
