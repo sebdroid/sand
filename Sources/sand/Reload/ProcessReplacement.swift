@@ -38,6 +38,10 @@ enum LaunchPath {
         }
         return URL(fileURLWithPath: path).deletingLastPathComponent().appendingPathComponent(destination).standardizedFileURL.path
     }
+
+    static func program(_ path: String?) -> String {
+        path.map { "\($0) -> \(target(of: $0))" } ?? "unknown"
+    }
 }
 
 // The content of the program at the launch path when sand started, which a config change that needs no reload compares

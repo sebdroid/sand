@@ -48,12 +48,30 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: swift build -c release --force-resolved-versions
-      - id: binary
+      # Only in this checkout: the repository keeps "dev", which every other build reports.
+      - name: write the version into sand
+        env:
+          VERSION: ${{ inputs.version }}
+          VERSION_FILE: Sources/sand/Version.swift
+          VERSION_LINE: '    static let current = "dev"'
         run: |
           set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          [[ ${VERSION} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "the version must look like 0.2.0, three numbers with no v in front"
+          [[ $(grep -cxF "${VERSION_LINE}" "${VERSION_FILE}") == 1 ]] || fail "${VERSION_FILE} must hold the line ${VERSION_LINE} once"
+          awk -v line="${VERSION_LINE}" -v version="${VERSION}" '$0 == line { sub(/"dev"/, "\"" version "\"") } { print }' "${VERSION_FILE}" > "${RUNNER_TEMP}/Version.swift"
+          mv "${RUNNER_TEMP}/Version.swift" "${VERSION_FILE}"
+      - run: swift build -c release --force-resolved-versions
+      - id: binary
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
           mkdir dist
           .build/release/sand --help > /dev/null
+          said=$(.build/release/sand --version)
+          [[ ${said} == "${VERSION}" ]] || fail "the binary says it is ${said}, not ${VERSION}"
           cp .build/release/sand "dist/${ASSET}"
           sha=$(shasum -a 256 "dist/${ASSET}" | cut -c1-64)
           echo "sha256=${sha}" >> "$GITHUB_OUTPUT"

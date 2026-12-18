@@ -113,15 +113,10 @@ final class ParkFile: Sendable {
         }
     }
 
-    // <pid>.json, and the <pid>.json.tmp a write leaves when it is killed.
     private static func files(in directory: URL) -> [(pid: Int32, url: URL)] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
         return names.compactMap { name in
-            let stem = name.hasSuffix(".json.tmp") ? name.dropLast(".json.tmp".count) : name.hasSuffix(".json") ? name.dropLast(".json".count) : nil
-            guard let stem, !stem.isEmpty, stem.allSatisfy({ $0.isASCII && $0.isWholeNumber }), let pid = Int32(stem) else {
-                return nil
-            }
-            return (pid, directory.appendingPathComponent(name))
+            PidFileName.pid(name).map { ($0, directory.appendingPathComponent(name)) }
         }
     }
 
@@ -142,5 +137,16 @@ final class ParkFile: Sendable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return decoder
+    }
+}
+
+// <pid>.json, and the <pid>.json.tmp a write leaves when it is killed.
+enum PidFileName {
+    static func pid(_ name: String) -> Int32? {
+        let stem = name.hasSuffix(".json.tmp") ? name.dropLast(".json.tmp".count) : name.hasSuffix(".json") ? name.dropLast(".json".count) : nil
+        guard let stem, !stem.isEmpty, stem.allSatisfy({ $0.isASCII && $0.isWholeNumber }) else {
+            return nil
+        }
+        return Int32(stem)
     }
 }

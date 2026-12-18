@@ -332,8 +332,9 @@ sand runs as `ec2-user`, so never sign in to that user's desktop, at the screen 
 | `sand doctor` | Checks Tart, `ssh` and `scp`, the config and each GitHub App key. |
 | `sand doctor --jobs` | Also reads each job queue once and shows the route each queued job would get. |
 | `sand destroy` | Removes the VMs and runners that a stopped sand left behind, and keeps a VM whose runner still runs a job. |
+| `sand --version` | Prints which version of sand this is. |
 
-Every command takes `--config <path>`. Without it, sand looks for the config in the places listed under [Where files live](#where-files-live).
+Every command but `sand --version` takes `--config <path>`. Without it, sand looks for the config in the places listed under [Where files live](#where-files-live).
 
 ## Exit codes
 
