@@ -211,13 +211,12 @@ struct Run: AsyncParsableCommand {
             },
             current: current,
             replacer: PosixSpawnReplacement(),
+            // Outside replaceProcess, which gives the stop signals their default action while it runs.
             guardReplacement: { replace in
-                signalHandler.replaceProcess {
-                    serving.remove()
-                    let code = replace()
-                    serving.restore()
-                    return code
-                }
+                serving.remove()
+                let outcome = signalHandler.replaceProcess(replace)
+                serving.restore()
+                return outcome
             },
             waitForShutdown: { await signalHandler.waitForShutdown() },
             launchPath: launchPath,
